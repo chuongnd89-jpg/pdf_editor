@@ -139,6 +139,30 @@ def test_full_api_workflow():
         )
         assert r_brush.status_code == 200 and r_brush.json()["changed"] is True
 
+        # 6b. Smart Lasso (only_detected=True) on page 1 around first detected purple answer
+        r_det_p1 = client.post(
+            f"/api/sessions/{sid}/pages/1/detect",
+            json={"preset": "purple", "sensitivity": 0.55, "halo_px": 2},
+        )
+        bx, by, bw, bh = r_det_p1.json()["bboxes"][0]
+        r_smart = client.post(
+            f"/api/sessions/{sid}/pages/1/erase-region",
+            json={
+                "mode": "lasso",
+                "points": [
+                    [bx - 5, by - 5],
+                    [bx + bw + 5, by - 5],
+                    [bx + bw + 5, by + bh + 5],
+                    [bx - 5, by + bh + 5],
+                ],
+                "fill_mode": "paper",
+                "only_detected": True,
+                "preset": "purple",
+                "sensitivity": 0.55,
+            },
+        )
+        assert r_smart.status_code == 200 and r_smart.json()["changed"] is True
+
         # 7. Simulate Undo via apply-patch (restore original patch on page 0)
         sub_orig = orig_arr[py : py + ph, px : px + pw]
         ok, buf = cv2.imencode(".png", sub_orig)

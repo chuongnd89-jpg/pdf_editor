@@ -60,6 +60,12 @@ class EraseRegionRequest(BaseModel):
     points: List[List[float]]
     brush_radius: float = Field(default=14.0, ge=1.0, le=200.0)
     fill_mode: str = "paper"
+    only_detected: bool = False
+    preset: str = "purple"
+    sensitivity: float = Field(default=0.55, ge=0.0, le=1.0)
+    halo_px: int = Field(default=2, ge=0, le=6)
+    custom_hue_deg: Optional[float] = None
+    hue_tolerance_deg: float = Field(default=24.0, ge=5.0, le=60.0)
 
 
 class SampleColorRequest(BaseModel):
@@ -456,6 +462,21 @@ async def erase_manual_region(sid: str, idx: int, req: EraseRegionRequest) -> di
             mask, bbox = _build_region_mask(w, h, req)
             if bbox is None or not np.any(mask):
                 return {"changed": False}
+
+            if req.only_detected:
+                det_mask, _ = detect_ink_mask(
+                    img,
+                    preset=req.preset,
+                    sensitivity=req.sensitivity,
+                    halo_px=req.halo_px,
+                    custom_hue_deg=req.custom_hue_deg,
+                    hue_tolerance_deg=req.hue_tolerance_deg,
+                )
+                mask = cv2.bitwise_and(mask, det_mask)
+                if not np.any(mask):
+                    return {"changed": False}
+                bx, by, bw, bh = cv2.boundingRect(mask)
+                bbox = (bx, by, bw, bh)
 
             patch_rect, patch_bgr = erase_region_patch(
                 img,

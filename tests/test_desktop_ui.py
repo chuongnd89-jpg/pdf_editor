@@ -96,6 +96,26 @@ def test_desktop_gui_end_to_end():
             win.update()
             assert np.array_equal(pm1.work_bgr, pm1.orig_bgr)
 
+            # 5b. Smart Lasso (only_detected=True) on Page 2 around a detected region
+            _pump_until(win, lambda: pm1.last_stats is not None, timeout_s=10.0)
+            bx, by, bw, bh = pm1.last_stats.bboxes[0]
+            win._commit_manual_erase(
+                "lasso",
+                [
+                    (float(bx - 5), float(by - 5)),
+                    (float(bx + bw + 5), float(by - 5)),
+                    (float(bx + bw + 5), float(by + bh + 5)),
+                    (float(bx - 5), float(by + bh + 5)),
+                ],
+                only_detected=True,
+            )
+            win.update()
+            assert len(pm1.undo_stack) == 1
+            assert not np.array_equal(pm1.work_bgr, pm1.orig_bgr)
+            win._perform_undo()
+            win.update()
+            assert np.array_equal(pm1.work_bgr, pm1.orig_bgr)
+
             # 6. Compare original toggle
             win._toggle_compare_original()
             assert win._compare_held is True

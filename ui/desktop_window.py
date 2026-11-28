@@ -518,6 +518,7 @@ class PdfInkEraserWindow(_BaseWindow):
         self._tool_btns: Dict[str, ctk.CTkButton] = {}
         tool_defs = [
             ("lasso", "〰 Khoanh xóa (L)"),
+            ("smart_lasso", "🎯 Khoanh xóa nét (M)"),
             ("rect", "▭ Khung xóa (R)"),
             ("brush", "✎ Cọ xóa (E)"),
             ("restore_brush", "↺ Cọ khôi phục (B)"),
@@ -1658,7 +1659,12 @@ class PdfInkEraserWindow(_BaseWindow):
         self._tool = tool_id
         for tid, btn in self._tool_btns.items():
             if tid == tool_id:
-                fg = "#10b981" if tid.startswith("restore") else "#2563eb"
+                if tid.startswith("restore"):
+                    fg = "#10b981"
+                elif tid == "smart_lasso":
+                    fg = "#ec4899"
+                else:
+                    fg = "#2563eb"
                 btn.configure(fg_color=fg)
             else:
                 btn.configure(fg_color="transparent")
@@ -1771,7 +1777,9 @@ class PdfInkEraserWindow(_BaseWindow):
         self._rect_start = None
 
         if self._tool == "lasso" and len(pts) >= 3:
-            self._commit_manual_erase("lasso", pts)
+            self._commit_manual_erase("lasso", pts, only_detected=False)
+        elif self._tool == "smart_lasso" and len(pts) >= 3:
+            self._commit_manual_erase("lasso", pts, only_detected=True)
         elif self._tool == "rect" and rstart and pts:
             ex, ey = pts[-1]
             if abs(ex - rstart[0]) >= 3 and abs(ey - rstart[1]) >= 3:
@@ -1811,9 +1819,10 @@ class PdfInkEraserWindow(_BaseWindow):
             return
 
         is_restore = self._tool.startswith("restore")
-        col = "#10b981" if is_restore else "#3b82f6"
+        is_smart = self._tool == "smart_lasso"
+        col = "#10b981" if is_restore else ("#ec4899" if is_smart else "#3b82f6")
 
-        if self._tool in {"lasso", "restore_lasso"} and len(self._drag_points) >= 2:
+        if self._tool in {"lasso", "smart_lasso", "restore_lasso"} and len(self._drag_points) >= 2:
             flat: List[float] = []
             for px, py in self._drag_points:
                 sx, sy = self._img_to_canvas(px, py)
@@ -1854,7 +1863,12 @@ class PdfInkEraserWindow(_BaseWindow):
                     tags=("drag_shape",),
                 )
 
-    def _commit_manual_erase(self, mode: str, points: List[Tuple[float, float]]) -> None:
+    def _commit_manual_erase(
+        self,
+        mode: str,
+        points: List[Tuple[float, float]],
+        only_detected: bool = False,
+    ) -> None:
         idx = self._current_page
         pm = self._get_page_memory(idx)
         h, w = pm.work_bgr.shape[:2]
@@ -1903,6 +1917,30 @@ class PdfInkEraserWindow(_BaseWindow):
         if bbox[2] <= 0 or bbox[3] <= 0 or not np.any(mask):
             return
 
+        if only_detected:
+            det_mask = pm.overlay_mask
+            if det_mask is None:
+                preset = self._current_preset_id()
+                sens = float(self._sens_slider.get()) / 100.0
+                halo = int(round(self._halo_slider.get()))
+                hue_deg = self._custom_hue_deg if preset == "custom" else None
+                tol_deg = float(self._tol_slider.get())
+                det_mask, _ = detect_ink_mask(
+                    pm.work_bgr,
+                    preset=preset,
+                    sensitivity=sens,
+                    halo_px=halo,
+                    custom_hue_deg=hue_deg,
+                    hue_tolerance_deg=tol_deg,
+                )
+                pm.overlay_mask = det_mask
+
+            mask = cv2.bitwise_and(mask, det_mask)
+            if not np.any(mask):
+                self._update_status("Không có nét phát hiện nào nằm trong vùng vừa khoanh")
+                return
+            bbox = cv2.boundingRect(mask)
+
         patch_rect, patch_bgr = erase_region_patch(
             pm.work_bgr, mask, bbox, fill_mode=self._fill_var.get()
         )
@@ -1911,7 +1949,14 @@ class PdfInkEraserWindow(_BaseWindow):
         pm.work_bgr[py : py + ph, px : px + pw] = patch_bgr
         after = patch_bgr.copy()
 
-        labels = {"lasso": "Khoanh vùng xóa", "rect": "Khung xóa", "brush": "Cọ tẩy xóa"}
+        if only_detected and pm.overlay_mask is not None:
+            pm.overlay_mask[mask > 0] = 0
+
+        labels = {
+            "lasso": "Khoanh xóa nét phát hiện" if only_detected else "Khoanh vùng xóa",
+            "rect": "Khung xóa",
+            "brush": "Cọ tẩy xóa",
+        }
         self._push_undo(idx, UndoStep(labels.get(mode, "Xóa vùng"), patch_rect, before, after))
         self._refresh_thumbnail(idx)
         self._redraw_image()
@@ -2137,6 +2182,7 @@ class PdfInkEraserWindow(_BaseWindow):
         k = (event.keysym or "").lower()
         mapping = {
             "l": "lasso",
+            "m": "smart_lasso",
             "r": "rect",
             "e": "brush",
             "b": "restore_brush",

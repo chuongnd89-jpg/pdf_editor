@@ -678,26 +678,34 @@ async function resetCurrentPage() {
 // Manual Mouse Tools: Lasso / Rect / Brush Erase & Restore Brush / Restore Lasso
 // ---------------------------------------------------------------------------
 
-async function commitManualErase(mode, points) {
+async function commitManualErase(mode, points, onlyDetected = false) {
   const idx = state.currentPage;
   await flushSync();
   try {
+    const payload = {
+      mode,
+      points,
+      brush_radius: state.brushRadius,
+      fill_mode: state.fillMode,
+      only_detected: onlyDetected,
+      ...getDetectPayload(),
+    };
     const resp = await fetch(
       `/api/sessions/${state.sessionId}/pages/${idx}/erase-region`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          mode,
-          points,
-          brush_radius: state.brushRadius,
-          fill_mode: state.fillMode,
-        }),
+        body: JSON.stringify(payload),
       }
     );
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || "Lỗi xóa vùng chọn");
-    if (!data.changed) return;
+    if (!data.changed) {
+      if (onlyDetected) {
+        showToast("Không có nét phát hiện nào nằm trong vùng bạn vừa khoanh.", "info", 2400);
+      }
+      return;
+    }
 
     const [px, py, pw, ph] = data.patch_rect;
     const beforeData = workCtx.getImageData(px, py, pw, ph);
@@ -706,7 +714,7 @@ async function commitManualErase(mode, points) {
     const afterData = workCtx.getImageData(px, py, pw, ph);
 
     const labelMap = {
-      lasso: "Khoanh vùng xóa",
+      lasso: onlyDetected ? "Khoanh xóa nét phát hiện" : "Khoanh vùng xóa",
       rect: "Khung chữ nhật xóa",
       brush: "Cọ tẩy xóa",
     };
@@ -936,15 +944,18 @@ function renderSvgOverlay() {
 
   if (!state.isDrawing) return;
 
-  if ((activeTool === "lasso" || activeTool === "restore_lasso") && state.dragPoints.length > 1) {
+  if ((activeTool === "lasso" || activeTool === "smart_lasso" || activeTool === "restore_lasso") && state.dragPoints.length > 1) {
     const isRestore = activeTool === "restore_lasso";
+    const isSmart = activeTool === "smart_lasso";
+    const strokeCol = isRestore ? "#10b981" : isSmart ? "#ec4899" : "#3b82f6";
+    const fillCol = isRestore ? "rgba(16,185,129,0.18)" : isSmart ? "rgba(236,72,153,0.18)" : "rgba(59,130,246,0.18)";
     const poly = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
     poly.setAttribute(
       "points",
       state.dragPoints.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ")
     );
-    poly.setAttribute("fill", isRestore ? "rgba(16,185,129,0.18)" : "rgba(59,130,246,0.18)");
-    poly.setAttribute("stroke", isRestore ? "#10b981" : "#3b82f6");
+    poly.setAttribute("fill", fillCol);
+    poly.setAttribute("stroke", strokeCol);
     poly.setAttribute("stroke-width", sw);
     poly.setAttribute("stroke-dasharray", dash);
     svg.appendChild(poly);
@@ -1443,7 +1454,11 @@ function bindEvents() {
 
     if (mode === "lasso") {
       if (pts.length >= 3) {
-        await commitManualErase("lasso", pts);
+        await commitManualErase("lasso", pts, false);
+      }
+    } else if (mode === "smart_lasso") {
+      if (pts.length >= 3) {
+        await commitManualErase("lasso", pts, true);
       }
     } else if (mode === "rect" && rStart && pts.length >= 1) {
       const end = pts[pts.length - 1];
@@ -1609,6 +1624,7 @@ function bindEvents() {
     const k = e.key.toLowerCase();
     if (k === "c") openCropModal();
     else if (k === "l") setTool("lasso");
+    else if (k === "m") setTool("smart_lasso");
     else if (k === "r") setTool("rect");
     else if (k === "e") setTool("brush");
     else if (k === "b") setTool("restore_brush");
