@@ -94,9 +94,21 @@ const el = {
   detectStatusBox: document.getElementById("detectStatusBox"),
   btnDetectNow: document.getElementById("btnDetectNow"),
   btnAutoCleanPage: document.getElementById("btnAutoCleanPage"),
+  btnAutoCropCurrent: document.getElementById("btnAutoCropCurrent"),
   btnAutoCleanAll: document.getElementById("btnAutoCleanAll"),
   btnUndoBatch: document.getElementById("btnUndoBatch"),
   btnResetPage: document.getElementById("btnResetPage"),
+  btnCropTool: document.getElementById("btnCropTool"),
+
+  cropModal: document.getElementById("cropModal"),
+  btnCloseCrop: document.getElementById("btnCloseCrop"),
+  btnCancelCrop: document.getElementById("btnCancelCrop"),
+  btnConfirmCrop: document.getElementById("btnConfirmCrop"),
+  btnAutoDetectCrop: document.getElementById("btnAutoDetectCrop"),
+  btnResetCropCorners: document.getElementById("btnResetCropCorners"),
+  cropCanvas: document.getElementById("cropCanvas"),
+  cropSvg: document.getElementById("cropSvg"),
+  cropStage: document.getElementById("cropStage"),
 
   loadingOverlay: document.getElementById("loadingOverlay"),
   loadingText: document.getElementById("loadingText"),
@@ -233,16 +245,20 @@ function refreshThumbnail(idx) {
 // File Upload & Session Loading
 // ---------------------------------------------------------------------------
 
-async function handleFileUpload(file) {
-  if (!file) return;
-  showLoading(`Đang đọc "${file.name}" và dựng trang...`);
+async function handleFileUpload(files) {
+  if (!files || files.length === 0) return;
+  const fileArr = Array.from(files);
+  const title = fileArr.length === 1 ? `"${fileArr[0].name}"` : `${fileArr.length} file ảnh`;
+  showLoading(`Đang xử lý ${title} và tự động tách nền...`);
   try {
     const form = new FormData();
-    form.append("file", file);
-    const resp = await fetch("/api/sessions", { method: "POST", body: form });
+    for (const f of fileArr) {
+      form.append("files", f);
+    }
+    const resp = await fetch("/api/sessions?auto_crop=true", { method: "POST", body: form });
     const data = await resp.json();
     if (!resp.ok) {
-      throw new Error(data.detail || "Không thể mở file PDF");
+      throw new Error(data.detail || "Không thể mở file");
     }
 
     state.sessionId = data.session_id;
@@ -265,6 +281,7 @@ async function handleFileUpload(file) {
     el.btnExport.disabled = false;
     el.btnDetectNow.disabled = false;
     el.btnAutoCleanPage.disabled = false;
+    el.btnAutoCropCurrent.disabled = false;
     el.btnAutoCleanAll.disabled = false;
     el.btnResetPage.disabled = false;
     el.btnUndoBatch.classList.toggle("hidden", !state.hasBatchBackup);
@@ -988,6 +1005,189 @@ function setCompareOriginal(active) {
 }
 
 // ---------------------------------------------------------------------------
+// Document Corner Cropping (Auto / Manual 4-Point Perspective Transform)
+// ---------------------------------------------------------------------------
+
+const cropState = {
+  rawImg: null,
+  rawWidth: 0,
+  rawHeight: 0,
+  corners: [], // [[x,y], [x,y], [x,y], [x,y]] in raw coords
+  activeCornerIdx: -1,
+  scale: 1,
+  offsetX: 0,
+  offsetY: 0,
+};
+
+async function openCropModal() {
+  if (!state.sessionId) return;
+  await flushSync();
+  const idx = state.currentPage;
+  showLoading("Đang nạp ảnh gốc để căn chỉnh 4 góc...");
+  try {
+    const [cornersResp, rawImg] = await Promise.all([
+      fetch(`/api/sessions/${state.sessionId}/pages/${idx}/crop-corners`).then((r) => r.json()),
+      loadImage(`/api/sessions/${state.sessionId}/pages/${idx}/image?kind=raw&t=${Date.now()}`),
+    ]);
+
+    cropState.rawImg = rawImg;
+    cropState.rawWidth = cornersResp.raw_width || rawImg.naturalWidth;
+    cropState.rawHeight = cornersResp.raw_height || rawImg.naturalHeight;
+    cropState.corners = cornersResp.corners.map((p) => [p[0], p[1]]);
+
+    el.cropModal.classList.remove("hidden");
+    renderCropStage();
+  } catch (err) {
+    showToast(err.message || "Lỗi nạp ảnh căn chỉnh", "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+function closeCropModal() {
+  el.cropModal.classList.add("hidden");
+  cropState.activeCornerIdx = -1;
+}
+
+function renderCropStage() {
+  if (!cropState.rawImg) return;
+  const container = el.cropStage;
+  const cw = container.clientWidth || 780;
+  const ch = container.clientHeight || 460;
+
+  el.cropCanvas.width = cw;
+  el.cropCanvas.height = ch;
+  el.cropSvg.setAttribute("viewBox", `0 0 ${cw} ${ch}`);
+
+  const ctx = el.cropCanvas.getContext("2d");
+  ctx.clearRect(0, 0, cw, ch);
+
+  const scale = Math.min((cw - 40) / cropState.rawWidth, (ch - 40) / cropState.rawHeight, 1.0);
+  cropState.scale = scale;
+  cropState.offsetX = (cw - cropState.rawWidth * scale) / 2;
+  cropState.offsetY = (ch - cropState.rawHeight * scale) / 2;
+
+  ctx.drawImage(
+    cropState.rawImg,
+    cropState.offsetX,
+    cropState.offsetY,
+    cropState.rawWidth * scale,
+    cropState.rawHeight * scale
+  );
+
+  renderCropSvgOverlay();
+}
+
+function renderCropSvgOverlay() {
+  const svg = el.cropSvg;
+  svg.innerHTML = "";
+  if (!cropState.corners || cropState.corners.length !== 4) return;
+
+  const pts = cropState.corners.map((p) => [
+    cropState.offsetX + p[0] * cropState.scale,
+    cropState.offsetY + p[1] * cropState.scale,
+  ]);
+
+  const poly = document.createElementNS("http://www.w3.org/2000/svg", "polygon");
+  poly.setAttribute("points", pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "));
+  poly.setAttribute("class", "crop-polygon");
+  svg.appendChild(poly);
+
+  pts.forEach((pt, i) => {
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", pt[0].toFixed(1));
+    circle.setAttribute("cy", pt[1].toFixed(1));
+    circle.setAttribute("r", "10");
+    circle.setAttribute("class", `crop-handle${i === cropState.activeCornerIdx ? " active" : ""}`);
+    circle.dataset.idx = String(i);
+    svg.appendChild(circle);
+  });
+}
+
+async function autoDetectCropCurrentPage() {
+  if (!state.sessionId) return;
+  await flushSync();
+  const idx = state.currentPage;
+  showLoading("Đang nhận diện mép giấy và tự động tách nền...");
+  try {
+    const resp = await fetch(`/api/sessions/${state.sessionId}/pages/${idx}/crop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ corners: null }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Không thể tự động tách giấy");
+
+    state.pages = data.summary.pages;
+    delete state.pageHistory[idx];
+    renderThumbnails();
+    await loadPage(idx);
+    showToast("Đã tự động tách giấy và nắn thẳng tài liệu!", "success");
+  } catch (err) {
+    showToast(err.message || "Lỗi tự động tách giấy", "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+async function confirmManualCrop() {
+  if (!state.sessionId) return;
+  const idx = state.currentPage;
+  closeCropModal();
+  showLoading("Đang nắn thẳng và tách giấy khỏi nền...");
+  try {
+    const resp = await fetch(`/api/sessions/${state.sessionId}/pages/${idx}/crop`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ corners: cropState.corners }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "Không thể tách giấy");
+
+    state.pages = data.summary.pages;
+    delete state.pageHistory[idx];
+    renderThumbnails();
+    await loadPage(idx);
+    showToast("Đã căn chỉnh 4 góc và tách giấy thành công!", "success");
+  } catch (err) {
+    showToast(err.message || "Lỗi tách giấy", "error");
+  } finally {
+    hideLoading();
+  }
+}
+
+async function autoDetectCropModalCorners() {
+  if (!state.sessionId) return;
+  const idx = state.currentPage;
+  try {
+    const cornersResp = await fetch(`/api/sessions/${state.sessionId}/pages/${idx}/crop-corners`).then((r) =>
+      r.json()
+    );
+    if (cornersResp.corners) {
+      cropState.corners = cornersResp.corners.map((p) => [p[0], p[1]]);
+      renderCropSvgOverlay();
+      showToast("Đã tự động dò thấy 4 góc mép giấy", "info");
+    }
+  } catch (err) {
+    showToast("Không tìm thấy mép giấy rõ ràng", "warning");
+  }
+}
+
+function resetCropModalCorners() {
+  const w = cropState.rawWidth;
+  const h = cropState.rawHeight;
+  const mx = w * 0.04;
+  const my = h * 0.04;
+  cropState.corners = [
+    [mx, my],
+    [w - mx, my],
+    [w - mx, h - my],
+    [mx, h - my],
+  ];
+  renderCropSvgOverlay();
+}
+
+// ---------------------------------------------------------------------------
 // Export PDF Modal
 // ---------------------------------------------------------------------------
 
@@ -1071,8 +1271,8 @@ function bindEvents() {
   el.btnOpenFile.addEventListener("click", () => el.fileInput.click());
   el.btnDropzoneOpen.addEventListener("click", () => el.fileInput.click());
   el.fileInput.addEventListener("change", (e) => {
-    const f = e.target.files?.[0];
-    if (f) handleFileUpload(f);
+    const fs = e.target.files;
+    if (fs && fs.length > 0) handleFileUpload(fs);
     el.fileInput.value = "";
   });
 
@@ -1089,8 +1289,8 @@ function bindEvents() {
     });
   });
   el.viewport.addEventListener("drop", (e) => {
-    const f = e.dataTransfer?.files?.[0];
-    if (f) handleFileUpload(f);
+    const fs = e.dataTransfer?.files;
+    if (fs && fs.length > 0) handleFileUpload(fs);
   });
 
   // Tool buttons
@@ -1286,9 +1486,45 @@ function bindEvents() {
   });
 
   el.btnAutoCleanPage.addEventListener("click", autoCleanCurrentPage);
+  el.btnAutoCropCurrent.addEventListener("click", autoDetectCropCurrentPage);
   el.btnAutoCleanAll.addEventListener("click", autoCleanAllPages);
   el.btnUndoBatch.addEventListener("click", undoBatchClean);
   el.btnResetPage.addEventListener("click", resetCurrentPage);
+
+  // Manual Crop Modal & SVG Handles
+  el.btnCropTool.addEventListener("click", openCropModal);
+  el.btnCloseCrop.addEventListener("click", closeCropModal);
+  el.btnCancelCrop.addEventListener("click", closeCropModal);
+  el.btnConfirmCrop.addEventListener("click", confirmManualCrop);
+  el.btnAutoDetectCrop.addEventListener("click", autoDetectCropModalCorners);
+  el.btnResetCropCorners.addEventListener("click", resetCropModalCorners);
+
+  el.cropSvg.addEventListener("mousedown", (e) => {
+    const handle = e.target.closest(".crop-handle");
+    if (handle) {
+      cropState.activeCornerIdx = Number(handle.dataset.idx);
+      renderCropSvgOverlay();
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (cropState.activeCornerIdx >= 0) {
+      const rect = el.cropStage.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const rawX = Math.max(0, Math.min(cropState.rawWidth, (sx - cropState.offsetX) / cropState.scale));
+      const rawY = Math.max(0, Math.min(cropState.rawHeight, (sy - cropState.offsetY) / cropState.scale));
+      cropState.corners[cropState.activeCornerIdx] = [rawX, rawY];
+      renderCropSvgOverlay();
+    }
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (cropState.activeCornerIdx >= 0) {
+      cropState.activeCornerIdx = -1;
+      renderCropSvgOverlay();
+    }
+  });
 
   // Export Modal
   el.btnExport.addEventListener("click", openExportModal);
@@ -1321,7 +1557,8 @@ function bindEvents() {
     }
 
     const k = e.key.toLowerCase();
-    if (k === "l") setTool("lasso");
+    if (k === "c") openCropModal();
+    else if (k === "l") setTool("lasso");
     else if (k === "r") setTool("rect");
     else if (k === "e") setTool("brush");
     else if (k === "b") setTool("restore_brush");

@@ -15,6 +15,10 @@
 
 ## 🌟 TÍNH NĂNG NỔI BẬT
 
+* 📸 **Import nhiều ảnh & Tự động tách riêng tài liệu khỏi nền bàn:**
+  * Cho phép chọn hoặc kéo thả **nhiều file ảnh cùng lúc** (`.jpg`, `.png`, `.webp`, `.bmp`).
+  * **Tự động nhận diện mép giấy** và dùng phép biến đổi phối cảnh 4 điểm (`Four-Point Perspective Transform`) để nắn thẳng và cắt sạch nền bàn, nền giường phía sau.
+  * Hỗ trợ **căn chỉnh 4 góc thủ công (`C`)** bằng cách kéo 4 điểm tròn trực quan.
 * 🎯 **Tự động nhận diện & xóa mực tím thông minh:**
   * Thuật toán phân tích quang phổ tương đối so với nền giấy cục bộ ($rel$), tự động cân bằng ánh sáng và triệt tiêu bóng râm do người chụp.
   * Phân biệt quang phổ mực tím ($\Delta_{RG} > 0 \land \Delta_{BG} > 0$), bảo vệ tuyệt đối chữ in đen và tiêu đề/khung kẻ xanh dương của đề bài.
@@ -86,6 +90,7 @@ pip install -r requirements.txt
 | **`B`** | Cọ khôi phục | Tô lên chi tiết bị xóa nhầm để lấy lại nét gốc |
 | **`U`** | Khoanh khôi phục | Khoanh vùng để phục hồi lại nguyên bản |
 | **`I`** | Chấm màu (Eyedropper) | Lấy mẫu màu nét bút trên trang |
+| **`C`** | Tách giấy (Crop) | Căn chỉnh 4 góc mép giấy thủ công để tách nền bàn |
 | **`Space`** / **Chuột phải** | Kéo trang (Pan) | Giữ phím Space hoặc chuột phải để di chuyển khung nhìn |
 | **`Cuộn chuột`** | Thu phóng (Zoom) | Phóng to / Thu nhỏ tại vị trí con trỏ chuột |
 | **`V`** | Xem bản gốc | Nhấn giữ để xem ảnh gốc trước khi sửa |

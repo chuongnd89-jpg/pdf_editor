@@ -15,10 +15,10 @@
           <span class="brand-icon" aria-hidden="true">✦</span>
           <span class="brand-title">PDF Ink Eraser</span>
         </div>
-        <button id="btnOpenFile" class="btn btn-secondary" title="Mở file PDF hoặc ảnh chụp bài tập">
-          <span>📂</span> Mở PDF
+        <button id="btnOpenFile" class="btn btn-secondary" title="Mở file PDF hoặc 1 hay nhiều ảnh chụp bài tập">
+          <span>📂</span> Mở PDF / Ảnh
         </button>
-        <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp" hidden />
+        <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp" multiple hidden />
         <span id="fileNameBadge" class="file-badge hidden">Chưa mở file</span>
       </div>
 
@@ -53,6 +53,11 @@
         <button class="tool-btn" data-tool="pan" title="Kéo di chuyển trang (Phím H hoặc giữ Space)">
           <span class="tool-ic">✋</span>
           <span class="tool-lbl">Kéo trang</span>
+        </button>
+        <div class="tool-sep"></div>
+        <button id="btnCropTool" class="tool-btn" title="Cắt tách giấy khỏi nền bàn / Chỉnh 4 góc tài liệu (Phím C)">
+          <span class="tool-ic">📐</span>
+          <span class="tool-lbl">Cắt tách giấy</span>
         </button>
 
         <div id="brushSizeGroup" class="brush-size-group hidden">
@@ -234,6 +239,9 @@
             <button id="btnAutoCleanPage" class="btn btn-accent btn-full" disabled>
               ✨ Tự động xóa mực ở trang này
             </button>
+            <button id="btnAutoCropCurrent" class="btn btn-secondary btn-full" disabled title="Tự động nhận diện mép giấy và tách nền">
+              📐 Tự động tách trang này khỏi nền
+            </button>
             <button id="btnAutoCleanAll" class="btn btn-secondary btn-full" disabled>
               📚 Tự động xóa tất cả các trang
             </button>
@@ -291,6 +299,31 @@
         <div class="modal-footer">
           <button id="btnCancelExport" class="btn btn-secondary">Hủy</button>
           <button id="btnConfirmExport" class="btn btn-primary">💾 Tải xuống PDF</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Manual Document Corner Crop Modal -->
+    <div id="cropModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-card-lg">
+        <div class="modal-header">
+          <h2>📐 Tách trang giấy khỏi nền bàn (Căn chỉnh 4 góc)</h2>
+          <button id="btnCloseCrop" class="btn btn-icon">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="crop-modal-hint">
+            Kéo 4 điểm tròn ở 4 góc để khớp với mép tờ giấy bài tập. Hệ thống sẽ tự động nắn thẳng và tách bỏ nền bàn phía sau.
+          </p>
+          <div id="cropStage" class="crop-stage-container">
+            <canvas id="cropCanvas"></canvas>
+            <svg id="cropSvg" xmlns="http://www.w3.org/2000/svg"></svg>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="btnAutoDetectCrop" class="btn btn-secondary">🔍 Tự động tìm mép giấy</button>
+          <button id="btnResetCropCorners" class="btn btn-ghost">↺ 4 góc mặc định</button>
+          <button id="btnCancelCrop" class="btn btn-secondary">Hủy</button>
+          <button id="btnConfirmCrop" class="btn btn-primary">✓ Cắt &amp; Tách giấy</button>
         </div>
       </div>
     </div>

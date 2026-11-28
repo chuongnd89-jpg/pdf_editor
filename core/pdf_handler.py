@@ -1,14 +1,16 @@
-"""PDF loading, high-resolution page rendering, and PDF export using PyMuPDF."""
+"""PDF loading, multi-image import, high-resolution rendering, and PDF export using PyMuPDF."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import cv2
 import fitz
 import numpy as np
+
+from core.doc_cropper import auto_crop_document, four_point_transform, detect_document_corners
 
 
 MAX_RENDER_SIDE = 2600
@@ -28,6 +30,9 @@ class PageSpec:
     render_dpi: float
     pixel_width: int
     pixel_height: int
+    raw_width: int = 0
+    raw_height: int = 0
+    has_raw: bool = False
 
 
 def _estimate_page_dpi(doc: fitz.Document, page: fitz.Page) -> float:
@@ -69,42 +74,14 @@ def _estimate_page_dpi(doc: fitz.Document, page: fitz.Page) -> float:
 def render_pdf_to_pages(
     input_path: Path,
     pages_dir: Path,
+    auto_crop_images: bool = True,
 ) -> List[PageSpec]:
-    """Render a PDF (or image file) into original PNGs and thumbnails inside pages_dir."""
+    """Render a single PDF or image file into original PNGs and thumbnails inside pages_dir."""
     pages_dir.mkdir(parents=True, exist_ok=True)
     ext = input_path.suffix.lower()
 
     if ext in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}:
-        img = cv2.imdecode(np.fromfile(str(input_path), dtype=np.uint8), cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError(f"Không thể đọc file ảnh: {input_path.name}")
-        h, w = img.shape[:2]
-        if max(h, w) > MAX_RENDER_SIDE:
-            scale = MAX_RENDER_SIDE / float(max(h, w))
-            img = cv2.resize(
-                img,
-                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
-                interpolation=cv2.INTER_AREA,
-            )
-            h, w = img.shape[:2]
-
-        orig_path = pages_dir / "page_0000_orig.png"
-        cv2.imencode(".png", img)[1].tofile(str(orig_path))
-        _write_thumbnail(img, pages_dir / "page_0000_thumb.png")
-
-        # Map pixels to standard ~150 DPI PDF points
-        pdf_w = w * 72.0 / 150.0
-        pdf_h = h * 72.0 / 150.0
-        return [
-            PageSpec(
-                index=0,
-                pdf_width_pt=pdf_w,
-                pdf_height_pt=pdf_h,
-                render_dpi=150.0,
-                pixel_width=w,
-                pixel_height=h,
-            )
-        ]
+        return render_image_files_to_pages([input_path], pages_dir, auto_crop=auto_crop_images)
 
     doc = fitz.open(str(input_path))
     if doc.page_count == 0:
@@ -135,10 +112,74 @@ def render_pdf_to_pages(
                     render_dpi=round(dpi, 1),
                     pixel_width=int(pix.width),
                     pixel_height=int(pix.height),
+                    raw_width=int(pix.width),
+                    raw_height=int(pix.height),
+                    has_raw=False,
                 )
             )
     finally:
         doc.close()
+
+    return specs
+
+
+def render_image_files_to_pages(
+    image_paths: List[Path],
+    pages_dir: Path,
+    auto_crop: bool = True,
+) -> List[PageSpec]:
+    """Import multiple image files into unified multi-page document structure.
+
+    Automatically detects document boundaries on backgrounds, perspective-rectifies the paper,
+    saves the uncropped original as raw for manual readjustment, and creates thumbnails.
+    """
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    specs: List[PageSpec] = []
+
+    for idx, path in enumerate(image_paths):
+        img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError(f"Không thể đọc file ảnh: {path.name}")
+
+        h, w = img.shape[:2]
+        if max(h, w) > MAX_RENDER_SIDE:
+            scale = MAX_RENDER_SIDE / float(max(h, w))
+            img = cv2.resize(
+                img,
+                (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+            h, w = img.shape[:2]
+
+        raw_path = pages_dir / f"page_{idx:04d}_raw.png"
+        cv2.imencode(".png", img)[1].tofile(str(raw_path))
+
+        cropped = img
+        if auto_crop:
+            cropped_candidate, detected_corners = auto_crop_document(img)
+            if detected_corners is not None:
+                cropped = cropped_candidate
+
+        ch, cw = cropped.shape[:2]
+        orig_path = pages_dir / f"page_{idx:04d}_orig.png"
+        cv2.imencode(".png", cropped)[1].tofile(str(orig_path))
+        _write_thumbnail(cropped, pages_dir / f"page_{idx:04d}_thumb.png")
+
+        pdf_w = cw * 72.0 / 150.0
+        pdf_h = ch * 72.0 / 150.0
+        specs.append(
+            PageSpec(
+                index=idx,
+                pdf_width_pt=round(pdf_w, 1),
+                pdf_height_pt=round(pdf_h, 1),
+                render_dpi=150.0,
+                pixel_width=cw,
+                pixel_height=ch,
+                raw_width=w,
+                raw_height=h,
+                has_raw=True,
+            )
+        )
 
     return specs
 
@@ -170,7 +211,7 @@ def export_pages_to_pdf(
     output_path: Path,
     quality_mode: str = "high",
 ) -> Path:
-    """Assemble edited page images into a PDF preserving original page dimensions.
+    """Assemble edited page images into a single PDF preserving page dimensions.
 
     quality_mode:
       - 'high': JPEG quality 92 (default, crisp & compact)

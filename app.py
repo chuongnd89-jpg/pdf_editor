@@ -73,6 +73,10 @@ class ApplyPatchRequest(BaseModel):
     patch_png_b64: str
 
 
+class ApplyCropRequest(BaseModel):
+    corners: Optional[List[List[float]]] = None
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -187,20 +191,37 @@ async def get_presets() -> dict:
 
 
 @app.post("/api/sessions")
-async def create_session(file: UploadFile = File(...)) -> dict:
-    filename = file.filename or "document.pdf"
-    ext = Path(filename).suffix.lower()
+async def create_session(
+    file: Optional[UploadFile] = File(None),
+    files: Optional[List[UploadFile]] = File(None),
+    auto_crop: bool = Query(default=True),
+) -> dict:
+    file_list = []
+    if files:
+        file_list.extend(files)
+    if file and file not in file_list:
+        file_list.append(file)
+
+    if not file_list:
+        raise HTTPException(status_code=400, detail="Vui lòng tải lên ít nhất một file PDF hoặc ảnh.")
+
     allowed = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
-    if ext not in allowed:
-        raise HTTPException(
-            status_code=400,
-            detail="Vui lòng chọn file PDF hoặc ảnh (.pdf, .png, .jpg, .webp).",
-        )
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="File tải lên bị rỗng.")
+    loaded_files = []
+    for f in file_list:
+        filename = f.filename or "document.pdf"
+        ext = Path(filename).suffix.lower()
+        if ext not in allowed:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Định dạng không hỗ trợ ({filename}). Vui lòng chọn .pdf, .png, .jpg, .webp.",
+            )
+        data = await f.read()
+        if not data:
+            raise HTTPException(status_code=400, detail=f"File {filename} bị rỗng.")
+        loaded_files.append((filename, data))
+
     try:
-        sess = session_manager.create_session(filename, data)
+        sess = session_manager.create_multi_file_session(loaded_files, auto_crop=auto_crop)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Không thể mở file: {exc}") from exc
     return sess.to_summary()
@@ -232,13 +253,18 @@ async def get_thumbnail(sid: str, idx: int) -> Response:
 async def get_page_image(
     sid: str,
     idx: int,
-    kind: str = Query(default="edited", pattern="^(edited|original)$"),
+    kind: str = Query(default="edited", pattern="^(edited|original|raw)$"),
 ) -> Response:
     sess = _get_session_or_404(sid)
     try:
         with sess.lock:
             sess._validate_idx(idx)
-            path = sess.orig_path(idx) if kind == "original" else sess.active_image_path(idx)
+            if kind == "raw":
+                path = sess.raw_path(idx) if sess.raw_path(idx).exists() else sess.orig_path(idx)
+            elif kind == "original":
+                path = sess.orig_path(idx)
+            else:
+                path = sess.active_image_path(idx)
             data = path.read_bytes()
     except IndexError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -247,6 +273,40 @@ async def get_page_image(
         media_type="image/png",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/api/sessions/{sid}/pages/{idx}/crop-corners")
+async def get_crop_corners(sid: str, idx: int) -> dict:
+    sess = _get_session_or_404(sid)
+    try:
+        corners = sess.get_detected_crop_corners(idx)
+        raw_bgr = sess.load_raw_bgr(idx)
+        h, w = raw_bgr.shape[:2]
+        return {
+            "corners": corners,
+            "raw_width": w,
+            "raw_height": h,
+        }
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/sessions/{sid}/pages/{idx}/crop")
+async def apply_crop(sid: str, idx: int, req: ApplyCropRequest) -> dict:
+    sess = _get_session_or_404(sid)
+    try:
+        ps = sess.apply_document_crop(idx, corners=req.corners)
+        return {
+            "ok": True,
+            "index": ps.index,
+            "width": ps.pixel_width,
+            "height": ps.pixel_height,
+            "summary": sess.to_summary(),
+        }
+    except IndexError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Lỗi cắt tài liệu: {exc}") from exc
 
 
 @app.put("/api/sessions/{sid}/pages/{idx}")

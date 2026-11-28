@@ -1,4 +1,4 @@
-"""Session management for uploaded PDFs, page edits, and batch-undo snapshots."""
+"""Session management for uploaded PDFs/images, page edits, document cropping, and undo snapshots."""
 
 from __future__ import annotations
 
@@ -13,7 +13,13 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
-from core.pdf_handler import PageSpec, render_pdf_to_pages, update_thumbnail_from_file
+from core.doc_cropper import detect_document_corners, four_point_transform
+from core.pdf_handler import (
+    PageSpec,
+    render_image_files_to_pages,
+    render_pdf_to_pages,
+    update_thumbnail_from_file,
+)
 
 
 SESSION_TTL_SECONDS = 6 * 3600
@@ -31,6 +37,9 @@ class PageState:
     pixel_height: int
     edited: bool = False
     batch_modified: bool = False
+    raw_width: int = 0
+    raw_height: int = 0
+    has_raw: bool = False
 
 
 @dataclass
@@ -53,6 +62,9 @@ class EditSession:
     @property
     def batch_backup_dir(self) -> Path:
         return self.root_dir / "batch_backup"
+
+    def raw_path(self, idx: int) -> Path:
+        return self.pages_dir / f"page_{idx:04d}_raw.png"
 
     def orig_path(self, idx: int) -> Path:
         return self.pages_dir / f"page_{idx:04d}_orig.png"
@@ -90,6 +102,68 @@ class EditSession:
             if img is None:
                 raise RuntimeError(f"Không thể đọc ảnh gốc trang {idx + 1}")
             return img
+
+    def load_raw_bgr(self, idx: int) -> np.ndarray:
+        with self.lock:
+            self._validate_idx(idx)
+            rp = self.raw_path(idx)
+            path = rp if rp.exists() else self.orig_path(idx)
+            img = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                raise RuntimeError(f"Không thể đọc ảnh raw trang {idx + 1}")
+            return img
+
+    def get_detected_crop_corners(self, idx: int) -> List[List[float]]:
+        with self.lock:
+            raw_img = self.load_raw_bgr(idx)
+            corners = detect_document_corners(raw_img)
+            h, w = raw_img.shape[:2]
+            if corners is not None:
+                return corners.tolist()
+            # Default inset 5% rectangle
+            margin_x = w * 0.05
+            margin_y = h * 0.05
+            return [
+                [margin_x, margin_y],
+                [w - margin_x, margin_y],
+                [w - margin_x, h - margin_y],
+                [margin_x, h - margin_y],
+            ]
+
+    def apply_document_crop(self, idx: int, corners: Optional[List[List[float]]] = None) -> PageState:
+        with self.lock:
+            ps = self._validate_idx(idx)
+            raw_img = self.load_raw_bgr(idx)
+            if corners is not None and len(corners) == 4:
+                pts = np.array(corners, dtype=np.float32)
+                cropped = four_point_transform(raw_img, pts)
+            else:
+                pts = detect_document_corners(raw_img)
+                if pts is not None:
+                    cropped = four_point_transform(raw_img, pts)
+                else:
+                    cropped = raw_img.copy()
+
+            ch, cw = cropped.shape[:2]
+            orig_p = self.orig_path(idx)
+            cv2.imencode(".png", cropped)[1].tofile(str(orig_p))
+
+            # Remove edited path so it resets to the new clean crop
+            ep = self.edited_path(idx)
+            if ep.exists():
+                ep.unlink()
+
+            update_thumbnail_from_file(orig_p, self.thumb_path(idx))
+
+            pdf_w = cw * 72.0 / 150.0
+            pdf_h = ch * 72.0 / 150.0
+            ps.pixel_width = cw
+            ps.pixel_height = ch
+            ps.pdf_width_pt = round(pdf_w, 1)
+            ps.pdf_height_pt = round(pdf_h, 1)
+            ps.edited = False
+            ps.batch_modified = False
+            return ps
 
     def save_edited_bgr(self, idx: int, img_bgr: np.ndarray, *, from_batch: bool = False) -> None:
         with self.lock:
@@ -187,6 +261,9 @@ class EditSession:
                         "index": p.index,
                         "width": p.pixel_width,
                         "height": p.pixel_height,
+                        "raw_width": p.raw_width,
+                        "raw_height": p.raw_height,
+                        "has_raw": p.has_raw,
                         "pdf_width_pt": round(p.pdf_width_pt, 1),
                         "pdf_height_pt": round(p.pdf_height_pt, 1),
                         "dpi": p.render_dpi,
@@ -198,7 +275,7 @@ class EditSession:
 
 
 class SessionManager:
-    """In-memory registry + on-disk storage for active PDF editing sessions."""
+    """In-memory registry + on-disk storage for active PDF/image editing sessions."""
 
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
@@ -229,18 +306,49 @@ class SessionManager:
                     except OSError:
                         pass
 
-    def create_session(self, filename: str, file_bytes: bytes) -> EditSession:
+    def create_session(self, filename: str, file_bytes: bytes, auto_crop: bool = True) -> EditSession:
+        return self.create_multi_file_session([(filename, file_bytes)], auto_crop=auto_crop)
+
+    def create_multi_file_session(
+        self,
+        files: List[Tuple[str, bytes]],
+        auto_crop: bool = True,
+    ) -> EditSession:
+        """Create a session supporting either 1 PDF or 1..N image files."""
+        if not files:
+            raise ValueError("Không có file nào được cung cấp.")
+
         self.cleanup_expired()
         sid = uuid.uuid4().hex[:12]
         root_dir = self.base_dir / sid
         root_dir.mkdir(parents=True, exist_ok=True)
+        pages_dir = root_dir / "pages"
+        pages_dir.mkdir(parents=True, exist_ok=True)
 
-        safe_name = Path(filename or "document.pdf").name
-        input_path = root_dir / f"source{Path(safe_name).suffix.lower() or '.pdf'}"
-        input_path.write_bytes(file_bytes)
+        is_pdf = len(files) == 1 and Path(files[0][0]).suffix.lower() == ".pdf"
 
         try:
-            specs: List[PageSpec] = render_pdf_to_pages(input_path, root_dir / "pages")
+            if is_pdf:
+                fname, fbytes = files[0]
+                safe_name = Path(fname).name
+                input_path = root_dir / f"source_{safe_name}"
+                input_path.write_bytes(fbytes)
+                specs = render_pdf_to_pages(input_path, pages_dir, auto_crop_images=auto_crop)
+                disp_name = safe_name
+            else:
+                saved_paths: List[Path] = []
+                for idx, (fname, fbytes) in enumerate(files):
+                    safe_name = Path(fname).name
+                    ipath = root_dir / f"input_{idx:04d}_{safe_name}"
+                    ipath.write_bytes(fbytes)
+                    saved_paths.append(ipath)
+
+                specs = render_image_files_to_pages(saved_paths, pages_dir, auto_crop=auto_crop)
+                disp_name = (
+                    f"{Path(files[0][0]).stem} + {len(files) - 1} ảnh khác"
+                    if len(files) > 1
+                    else Path(files[0][0]).name
+                )
         except Exception:
             shutil.rmtree(root_dir, ignore_errors=True)
             raise
@@ -253,13 +361,16 @@ class SessionManager:
                 render_dpi=s.render_dpi,
                 pixel_width=s.pixel_width,
                 pixel_height=s.pixel_height,
+                raw_width=s.raw_width,
+                raw_height=s.raw_height,
+                has_raw=s.has_raw,
                 edited=False,
             )
             for s in specs
         ]
         sess = EditSession(
             session_id=sid,
-            original_filename=safe_name,
+            original_filename=disp_name,
             root_dir=root_dir,
             pages=pages,
         )

@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from core.doc_cropper import detect_document_corners, four_point_transform
 from core.ink_detector import (
     INK_PRESETS,
     DetectionStats,
@@ -82,6 +83,219 @@ class _BaseWindow(ctk.CTk, *((tkdnd.TkinterDnD.DnDWrapper,) if HAS_DND else ()))
                 self.dnd_enabled = True
             except Exception:
                 self.dnd_enabled = False
+
+
+class ManualCropDialog(ctk.CTkToplevel):
+    """Interactive modal dialog allowing user to drag 4 corners to crop document from desk background."""
+
+    def __init__(
+        self,
+        parent: "PdfInkEraserWindow",
+        raw_bgr: np.ndarray,
+        initial_corners: Optional[List[List[float]]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Tách trang giấy khỏi nền (Chỉnh 4 góc)")
+        self.geometry("860x640")
+        self.minsize(720, 520)
+        self.transient(parent)
+        self.grab_set()
+
+        self._raw_bgr = raw_bgr
+        self._raw_h, self._raw_w = raw_bgr.shape[:2]
+        self.confirmed_corners: Optional[List[List[float]]] = None
+
+        if initial_corners is not None and len(initial_corners) == 4:
+            self._corners = [list(pt) for pt in initial_corners]
+        else:
+            det = detect_document_corners(raw_bgr)
+            if det is not None:
+                self._corners = det.tolist()
+            else:
+                mx, my = self._raw_w * 0.05, self._raw_h * 0.05
+                self._corners = [
+                    [mx, my],
+                    [self._raw_w - mx, my],
+                    [self._raw_w - mx, self._raw_h - my],
+                    [mx, self._raw_h - my],
+                ]
+
+        self._active_idx: int = -1
+        self._scale: float = 1.0
+        self._offset_x: float = 0.0
+        self._offset_y: float = 0.0
+        self._photo_ref: Optional[ImageTk.PhotoImage] = None
+
+        self._build_ui()
+        self.after(50, self._render_canvas)
+
+    def _build_ui(self) -> None:
+        top_bar = ctk.CTkFrame(self, fg_color="transparent")
+        top_bar.pack(fill="x", padx=16, pady=(12, 6))
+
+        ctk.CTkLabel(
+            top_bar,
+            text="Kéo thả 4 điểm tròn màu xanh ở 4 góc để khớp với mép trang giấy bài tập",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(side="left")
+
+        btn_auto = ctk.CTkButton(
+            top_bar,
+            text="🔍 Tự động tìm mép",
+            width=135,
+            height=28,
+            fg_color="#252e3f",
+            hover_color="#323d52",
+            command=self._on_auto_detect,
+        )
+        btn_auto.pack(side="right", padx=(8, 0))
+
+        btn_reset = ctk.CTkButton(
+            top_bar,
+            text="↺ 4 góc mặc định",
+            width=120,
+            height=28,
+            fg_color="#252e3f",
+            hover_color="#323d52",
+            command=self._on_reset,
+        )
+        btn_reset.pack(side="right")
+
+        self._canvas = tk.Canvas(self, bg="#0f131a", highlightthickness=0, bd=0)
+        self._canvas.pack(fill="both", expand=True, padx=16, pady=6)
+
+        self._canvas.bind("<Configure>", lambda _e: self._render_canvas())
+        self._canvas.bind("<ButtonPress-1>", self._on_mouse_down)
+        self._canvas.bind("<B1-Motion>", self._on_mouse_drag)
+        self._canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
+
+        bottom_bar = ctk.CTkFrame(self, fg_color="transparent")
+        bottom_bar.pack(fill="x", padx=16, pady=(6, 14))
+
+        ctk.CTkButton(
+            bottom_bar,
+            text="Hủy",
+            width=100,
+            fg_color="gray30",
+            hover_color="gray40",
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            bottom_bar,
+            text="✓ Tách giấy & Nắn thẳng",
+            width=175,
+            fg_color="#2563eb",
+            hover_color="#1d4ed8",
+            font=ctk.CTkFont(weight="bold"),
+            command=self._on_confirm,
+        ).pack(side="right")
+
+    def _on_auto_detect(self) -> None:
+        det = detect_document_corners(self._raw_bgr)
+        if det is not None:
+            self._corners = det.tolist()
+            self._render_canvas()
+        else:
+            messagebox.showinfo("Thông báo", "Không nhận diện được mép giấy rõ ràng. Bạn có thể kéo 4 góc bằng tay.")
+
+    def _on_reset(self) -> None:
+        mx, my = self._raw_w * 0.05, self._raw_h * 0.05
+        self._corners = [
+            [mx, my],
+            [self._raw_w - mx, my],
+            [self._raw_w - mx, self._raw_h - my],
+            [mx, self._raw_h - my],
+        ]
+        self._render_canvas()
+
+    def _on_confirm(self) -> None:
+        self.confirmed_corners = [list(pt) for pt in self._corners]
+        self.destroy()
+
+    def _render_canvas(self) -> None:
+        cw = max(50, self._canvas.winfo_width())
+        ch = max(50, self._canvas.winfo_height())
+
+        scale = min((cw - 30) / self._raw_w, (ch - 30) / self._raw_h, 1.0)
+        self._scale = scale
+        self._offset_x = (cw - self._raw_w * scale) / 2.0
+        self._offset_y = (ch - self._raw_h * scale) / 2.0
+
+        dw = max(1, int(round(self._raw_w * scale)))
+        dh = max(1, int(round(self._raw_h * scale)))
+
+        small_bgr = cv2.resize(self._raw_bgr, (dw, dh), interpolation=cv2.INTER_AREA)
+        small_rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+        pil_im = Image.fromarray(small_rgb)
+        self._photo_ref = ImageTk.PhotoImage(pil_im)
+
+        self._canvas.delete("all")
+        self._canvas.create_image(
+            self._offset_x,
+            self._offset_y,
+            anchor="nw",
+            image=self._photo_ref,
+            tags=("bg_img",),
+        )
+
+        flat_poly = []
+        for pt in self._corners:
+            sx = self._offset_x + pt[0] * self._scale
+            sy = self._offset_y + pt[1] * self._scale
+            flat_poly.extend([sx, sy])
+
+        self._canvas.create_polygon(
+            *flat_poly,
+            outline="#3b82f6",
+            fill="#3b82f6",
+            stipple="gray25",
+            width=2,
+            dash=(6, 4),
+            tags=("poly",),
+        )
+
+        r = 10
+        for i, pt in enumerate(self._corners):
+            sx = self._offset_x + pt[0] * self._scale
+            sy = self._offset_y + pt[1] * self._scale
+            col = "#60a5fa" if i == self._active_idx else "#3b82f6"
+            self._canvas.create_oval(
+                sx - r,
+                sy - r,
+                sx + r,
+                sy + r,
+                fill=col,
+                outline="#ffffff",
+                width=2,
+                tags=("handle", f"handle_{i}"),
+            )
+
+    def _on_mouse_down(self, event) -> None:
+        mx, my = event.x, event.y
+        best_dist = 28.0
+        best_idx = -1
+        for i, pt in enumerate(self._corners):
+            sx = self._offset_x + pt[0] * self._scale
+            sy = self._offset_y + pt[1] * self._scale
+            dist = np.hypot(mx - sx, my - sy)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+        self._active_idx = best_idx
+        if best_idx >= 0:
+            self._render_canvas()
+
+    def _on_mouse_drag(self, event) -> None:
+        if self._active_idx >= 0:
+            raw_x = max(0.0, min(float(self._raw_w), (event.x - self._offset_x) / self._scale))
+            raw_y = max(0.0, min(float(self._raw_h), (event.y - self._offset_y) / self._scale))
+            self._corners[self._active_idx] = [raw_x, raw_y]
+            self._render_canvas()
+
+    def _on_mouse_up(self, _event) -> None:
+        self._active_idx = -1
+        self._render_canvas()
 
 
 class ExportDialog(ctk.CTkToplevel):
@@ -262,6 +476,7 @@ class PdfInkEraserWindow(_BaseWindow):
             ("restore_lasso", "⟲ Khoanh khôi phục (U)"),
             ("eyedropper", "💧 Chấm màu (I)"),
             ("pan", "✋ Kéo (H)"),
+            ("crop", "📐 Tách giấy (C)"),
         ]
         for tid, label in tool_defs:
             btn = ctk.CTkButton(
@@ -649,7 +864,17 @@ class PdfInkEraserWindow(_BaseWindow):
             state="disabled",
             command=self._auto_clean_current_page,
         )
-        self._btn_auto_page.pack(fill="x", padx=6, pady=(0, 8))
+        self._btn_auto_page.pack(fill="x", padx=6, pady=(0, 6))
+
+        self._btn_auto_crop = ctk.CTkButton(
+            rscroll,
+            text="📐 Tự động tách trang này khỏi nền",
+            fg_color="#252e3f",
+            hover_color="#323d52",
+            state="disabled",
+            command=self._auto_crop_current_page,
+        )
+        self._btn_auto_crop.pack(fill="x", padx=6, pady=(0, 8))
 
         self._btn_auto_all = ctk.CTkButton(
             rscroll,
@@ -744,41 +969,47 @@ class PdfInkEraserWindow(_BaseWindow):
     def _choose_open_file(self) -> None:
         if self._busy:
             return
-        path = filedialog.askopenfilename(
-            title="Chọn file PDF hoặc ảnh phiếu bài tập",
+        paths = filedialog.askopenfilenames(
+            title="Chọn 1 hoặc nhiều file PDF / ảnh bài tập",
             filetypes=[
                 ("PDF và Ảnh", "*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
                 ("PDF files", "*.pdf"),
                 ("Image files", "*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
             ],
         )
-        if path:
-            self.open_file(path)
+        if paths:
+            self.open_files(list(paths))
 
     def _on_drop_files(self, event) -> None:
         raw = event.data or ""
-        # Handle brace-wrapped paths from TkinterDnD on Windows
         matches = re.findall(r"\{([^}]+)\}|(\S+)", raw)
+        valid_paths = []
         for m1, m2 in matches:
             cand = (m1 or m2).strip()
             if Path(cand).suffix.lower() in SUPPORTED_EXTS:
-                self.open_file(cand)
-                return
+                valid_paths.append(cand)
+        if valid_paths:
+            self.open_files(valid_paths)
+            return
         messagebox.showwarning("Định dạng không hỗ trợ", "Vui lòng kéo thả file PDF hoặc ảnh.")
 
     def open_file(self, file_path: str) -> None:
-        p = Path(file_path)
-        if not p.exists() or p.suffix.lower() not in SUPPORTED_EXTS:
-            messagebox.showerror("Lỗi mở file", f"File không hợp lệ: {p.name}")
+        self.open_files([file_path])
+
+    def open_files(self, file_paths: List[str]) -> None:
+        valid_p = [Path(p) for p in file_paths if Path(p).exists() and Path(p).suffix.lower() in SUPPORTED_EXTS]
+        if not valid_p:
+            messagebox.showerror("Lỗi mở file", "Không có file hợp lệ nào.")
             return
 
-        self._set_busy(True, f"Đang mở '{p.name}' và dựng các trang...")
+        title = f"'{valid_p[0].name}'" if len(valid_p) == 1 else f"{len(valid_p)} file ảnh"
+        self._set_busy(True, f"Đang nạp {title} và tự động tách nền tài liệu...")
 
         def _worker() -> None:
             try:
-                data = p.read_bytes()
-                sess = self._session_mgr.create_session(p.name, data)
-                self._ui_queue.put(("session_loaded", (sess, str(p.parent))))
+                pairs = [(p.name, p.read_bytes()) for p in valid_p]
+                sess = self._session_mgr.create_multi_file_session(pairs, auto_crop=True)
+                self._ui_queue.put(("session_loaded", (sess, str(valid_p[0].parent))))
             except Exception as exc:
                 self._ui_queue.put(("error", f"Không thể mở file: {exc}"))
 
@@ -802,6 +1033,7 @@ class PdfInkEraserWindow(_BaseWindow):
             self._btn_compare,
             self._btn_detect,
             self._btn_auto_page,
+            self._btn_auto_crop,
             self._btn_auto_all,
             self._btn_reset_page,
         ):
@@ -1138,6 +1370,51 @@ class PdfInkEraserWindow(_BaseWindow):
             )
         self._redraw_image()
 
+    def _auto_crop_current_page(self) -> None:
+        if not self._session or self._busy:
+            return
+        idx = self._current_page
+        self._set_busy(True, f"Đang nhận diện mép giấy và tách nền trang {idx + 1}...")
+
+        def _worker() -> None:
+            try:
+                ps = self._session.apply_document_crop(idx, corners=None)
+                self._ui_queue.put(("crop_done", idx))
+            except Exception as exc:
+                self._ui_queue.put(("error", f"Lỗi tách giấy: {exc}"))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_manual_crop_dialog(self) -> None:
+        if not self._session or self._busy:
+            return
+        idx = self._current_page
+        raw_bgr = self._session.load_raw_bgr(idx)
+        corners = self._session.get_detected_crop_corners(idx)
+
+        dlg = ManualCropDialog(self, raw_bgr=raw_bgr, initial_corners=corners)
+        self.wait_window(dlg)
+        if dlg.confirmed_corners is not None:
+            self._set_busy(True, f"Đang căn chỉnh 4 góc và tách giấy trang {idx + 1}...")
+
+            def _worker() -> None:
+                try:
+                    self._session.apply_document_crop(idx, corners=dlg.confirmed_corners)
+                    self._ui_queue.put(("crop_done", idx))
+                except Exception as exc:
+                    self._ui_queue.put(("error", f"Lỗi tách giấy: {exc}"))
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_crop_done(self, idx: int) -> None:
+        self._set_busy(False)
+        if idx in self._page_cache:
+            del self._page_cache[idx]
+        self._refresh_thumbnail(idx)
+        self._select_page(idx)
+        self._update_status(f"Đã tách giấy và nắn thẳng tài liệu trang {idx + 1}")
+        messagebox.showinfo("Thành công", f"Đã tách giấy và nắn thẳng tài liệu trang {idx + 1}!")
+
     def _auto_clean_current_page(self) -> None:
         if not self._session or self._busy:
             return
@@ -1327,6 +1604,9 @@ class PdfInkEraserWindow(_BaseWindow):
     # ------------------------------------------------------------------
 
     def _set_tool(self, tool_id: str) -> None:
+        if tool_id == "crop":
+            self._open_manual_crop_dialog()
+            return
         self._tool = tool_id
         for tid, btn in self._tool_btns.items():
             if tid == tool_id:
@@ -1815,6 +2095,7 @@ class PdfInkEraserWindow(_BaseWindow):
             "u": "restore_lasso",
             "i": "eyedropper",
             "h": "pan",
+            "c": "crop",
         }
         if k in mapping:
             self._set_tool(mapping[k])
@@ -1852,6 +2133,8 @@ class PdfInkEraserWindow(_BaseWindow):
                 self._on_session_loaded(sess, sdir)
             elif kind == "detect_done":
                 self._on_detect_done(*payload)
+            elif kind == "crop_done":
+                self._on_crop_done(payload)
             elif kind == "auto_clean_empty":
                 self._set_busy(False, f"Trang {payload + 1} không phát hiện mực viết tay.")
                 messagebox.showinfo("Thông báo", "Không phát hiện chữ viết tay cần xóa trên trang này.")
