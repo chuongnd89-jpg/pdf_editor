@@ -185,7 +185,12 @@ def detect_ink_mask(
     fringe_dark = max(0.03, core_dark * 0.45)
 
     # Protect black / dark-neutral printed ink and clear printed blue ink from blind halo
-    black_protect = ((mx < 0.30) & (sat < 0.22)) | ((darkness > 0.68) & (chroma < 0.085))
+    # Also require meaningful absolute chroma on dark pixels so JPEG/lens fringe on B&W text never triggers
+    black_protect = (
+        ((mx < 0.32) & (sat < 0.24))
+        | ((mx < 0.45) & (chroma < 0.085))
+        | ((darkness > 0.68) & (chroma < 0.095))
+    )
     blue_protect = (rel_b > rel_g + 0.04) & (rel_g > rel_r + 0.025) & (chroma > 0.08)
 
     rg_dip = rel_r - rel_g
@@ -286,52 +291,100 @@ def detect_ink_mask(
 
     elif preset == "pencil":
         # Grayscale / pencil handwriting on B&W printed worksheets:
-        # Protects horizontal ruled lines, solid illustration boxes, and small printed glyphs,
-        # while proposing taller handwritten strokes that cross lines or lighter graphite marks.
+        # 1. Protect horizontal ruled lines & solid illustration boxes/badges.
+        # 2. Measure uniform printed font height (font_h) and printed-text row bands on RAW strokes
+        #    so uniform printed characters (e.g., 'C Write.', 'Is he listening?') are preserved.
+        # 3. Bridge vertical 1-2px ruled-line cuts on remaining strokes to detect tall/irregular handwriting.
         h, w = img_bgr.shape[:2]
         gray_img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         gray_bg = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         rel_gray = np.clip(gray_img / np.maximum(gray_bg, 24.0), 0.0, 1.0)
 
-        ink_thr = 0.74 + 0.10 * sens
+        ink_thr = 0.76 + 0.08 * sens
         dark_all = (rel_gray < ink_thr).astype(np.uint8) * 255
-        horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 24), 1))
+
+        horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(21, w // 30), 1))
         ruled_lines = cv2.morphologyEx(dark_all, cv2.MORPH_OPEN, horiz_k)
-        ruled_lines = cv2.dilate(ruled_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        ruled_protect = cv2.dilate(ruled_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
 
         closed_blocks = cv2.morphologyEx(
             (rel_gray < 0.72).astype(np.uint8) * 255,
             cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)),
+            cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)),
         )
         num_l, labels, stats, _ = cv2.connectedComponentsWithStats(closed_blocks, connectivity=8)
         dense_blocks = np.zeros((h, w), dtype=np.uint8)
         for cid in range(1, num_l):
             _, _, bw, bh, area = stats[cid]
             fill_ratio = area / max(1, bw * bh)
-            if (bw > 40 and bh > 40 and fill_ratio > 0.52) or area > (w * h * 0.015):
-                dense_blocks[labels == cid] = 255
+            comp = labels == cid
+            med_rel = float(np.median(rel_gray[comp]))
+            if (bw > 38 and bh > 38 and fill_ratio > 0.48) or (
+                bw >= 16 and bh >= 16 and fill_ratio > 0.58 and med_rel < 0.45
+            ):
+                dense_blocks[comp] = 255
         dense_blocks = cv2.dilate(
-            dense_blocks, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+            dense_blocks, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
         )
 
+        # Raw candidate strokes (prior to vertical bridging) for accurate printed font estimation
         cand = ((rel_gray < ink_thr) & (ruled_lines == 0) & (dense_blocks == 0)).astype(np.uint8) * 255
-        bridged = cv2.dilate(cand, np.ones((11, 1), dtype=np.uint8))
+        num_raw, raw_lbl, raw_st, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+
+        min_font_h = max(9.0, h * 0.011)
+        max_font_h = max(20.0, h * 0.025)
+        glyph_hs = [
+            raw_st[cid, cv2.CC_STAT_HEIGHT]
+            for cid in range(1, num_raw)
+            if min_font_h <= raw_st[cid, cv2.CC_STAT_HEIGHT] <= max_font_h
+            and 2 <= raw_st[cid, cv2.CC_STAT_WIDTH] <= max_font_h * 1.4
+            and raw_st[cid, cv2.CC_STAT_AREA] >= 10
+        ]
+        font_h = float(np.median(glyph_hs)) if glyph_hs else max(13.0, h * 0.015)
+
+        row_counts = np.zeros(h, dtype=np.int32)
+        printed_glyph_mask = np.zeros((h, w), dtype=np.uint8)
+        raw_uniform_ids = []
+        for cid in range(1, num_raw):
+            _, by, bw, bh, area = raw_st[cid]
+            if (0.45 * font_h <= bh <= 1.95 * font_h) and (bw <= 2.8 * font_h) and area >= 8:
+                comp = raw_lbl == cid
+                if float(np.percentile(rel_gray[comp], 25)) < 0.58:
+                    raw_uniform_ids.append((cid, by, bh))
+                    row_counts[by : by + bh] += 1
+
+        printed_row_band = row_counts >= 4
+        for cid, by, bh in raw_uniform_ids:
+            if np.any(printed_row_band[by : by + bh]):
+                printed_glyph_mask[raw_lbl == cid] = 255
+
+        cand_non_printed = cv2.bitwise_and(cand, cv2.bitwise_not(printed_glyph_mask))
+        bridged = cv2.dilate(cand_non_printed, np.ones((7, 1), dtype=np.uint8))
         num_c, c_lbl, c_st, _ = cv2.connectedComponentsWithStats(bridged, connectivity=8)
 
-        min_hand_h = max(22, int(round(h * (0.029 - 0.008 * sens))))
-        keep_ids = c_st[:, cv2.CC_STAT_HEIGHT] >= min_hand_h
-        keep_ids[0] = False
-        tall_mask = np.where(keep_ids[c_lbl], np.uint8(255), np.uint8(0))
+        handwriting = np.zeros((h, w), dtype=np.uint8)
+        tall_thresh = (2.35 - 0.45 * sens) * font_h
+        for cid in range(1, num_c):
+            _, by, bw, bh, area = c_st[cid]
+            if area < 12:
+                continue
+            on_printed_row = bool(np.any(printed_row_band[by : by + bh]))
+            if bh >= tall_thresh or (not on_printed_row and (bw >= 2.4 * font_h or area >= font_h * font_h * 2.0)):
+                handwriting[c_lbl == cid] = 255
+            else:
+                comp = c_lbl == cid
+                if float(np.median(rel_gray[comp])) > 0.50 and not on_printed_row:
+                    handwriting[comp] = 255
 
-        handwriting = cv2.bitwise_and(cand, tall_mask)
+        handwriting = cv2.bitwise_and(cand_non_printed, handwriting)
         if halo > 0:
             k_h = halo * 2 + 1
             handwriting = cv2.dilate(
                 handwriting, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_h, k_h))
             )
-            handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(ruled_lines))
+            handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(ruled_protect))
             handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(dense_blocks))
+            handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(printed_glyph_mask))
 
         return handwriting, _compute_region_stats(handwriting)
 
