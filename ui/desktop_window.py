@@ -121,6 +121,8 @@ class ManualCropDialog(ctk.CTkToplevel):
                 ]
 
         self._active_idx: int = -1
+        self._draw_mode: bool = False
+        self._drawn_pts: List[List[float]] = []
         self._scale: float = 1.0
         self._offset_x: float = 0.0
         self._offset_y: float = 0.0
@@ -159,7 +161,18 @@ class ManualCropDialog(ctk.CTkToplevel):
             hover_color="#323d52",
             command=self._on_reset,
         )
-        btn_reset.pack(side="right")
+        btn_reset.pack(side="right", padx=(8, 0))
+
+        btn_draw = ctk.CTkButton(
+            top_bar,
+            text="✏️ Vẽ lại 4 góc",
+            width=115,
+            height=28,
+            fg_color="#047857",
+            hover_color="#065f46",
+            command=self._on_start_draw_quad,
+        )
+        btn_draw.pack(side="right")
 
         self._canvas = tk.Canvas(self, bg="#0f131a", highlightthickness=0, bd=0)
         self._canvas.pack(fill="both", expand=True, padx=16, pady=6)
@@ -191,7 +204,14 @@ class ManualCropDialog(ctk.CTkToplevel):
             command=self._on_confirm,
         ).pack(side="right")
 
+    def _on_start_draw_quad(self) -> None:
+        self._draw_mode = True
+        self._drawn_pts = []
+        self._canvas.configure(cursor="crosshair")
+        self._render_canvas()
+
     def _on_auto_detect(self) -> None:
+        self._draw_mode = False
         det = detect_document_corners(self._raw_bgr)
         if det is not None:
             self._corners = det.tolist()
@@ -239,6 +259,22 @@ class ManualCropDialog(ctk.CTkToplevel):
             tags=("bg_img",),
         )
 
+        if self._draw_mode:
+            pts_s = [
+                (self._offset_x + pt[0] * self._scale, self._offset_y + pt[1] * self._scale)
+                for pt in self._drawn_pts
+            ]
+            if len(pts_s) >= 2:
+                flat = [c for p in pts_s for c in p]
+                self._canvas.create_line(
+                    *flat, fill="#10b981", width=2.5, dash=(6, 4), tags=("poly",)
+                )
+            for sx, sy in pts_s:
+                self._canvas.create_oval(
+                    sx - 8, sy - 8, sx + 8, sy + 8, fill="#10b981", outline="#ffffff", width=2, tags=("handle",)
+                )
+            return
+
         flat_poly = []
         for pt in self._corners:
             sx = self._offset_x + pt[0] * self._scale
@@ -272,6 +308,18 @@ class ManualCropDialog(ctk.CTkToplevel):
             )
 
     def _on_mouse_down(self, event) -> None:
+        if self._draw_mode:
+            raw_x = max(0.0, min(float(self._raw_w), (event.x - self._offset_x) / self._scale))
+            raw_y = max(0.0, min(float(self._raw_h), (event.y - self._offset_y) / self._scale))
+            self._drawn_pts.append([raw_x, raw_y])
+            if len(self._drawn_pts) >= 4:
+                self._corners = self._drawn_pts[:4]
+                self._draw_mode = False
+                self._drawn_pts = []
+                self._canvas.configure(cursor="arrow")
+            self._render_canvas()
+            return
+
         mx, my = event.x, event.y
         best_dist = 28.0
         best_idx = -1

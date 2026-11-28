@@ -1,13 +1,13 @@
 """Document boundary detection, quadrilateral corner ordering, and perspective rectification.
 
-Enables photographed paper worksheets (skewed, angled, on a desk/table background)
-to be automatically detected, cropped from the background, and flattened (dewarped),
-with support for user manual quad adjustments.
+Enables photographed paper worksheets (skewed, angled, on a desk or patterned tablecloth
+background) to be automatically detected, cropped from the background, and flattened
+(dewarped), with support for user manual 4-corner quad drawing and adjustments.
 """
 
 from __future__ import annotations
 
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -31,75 +31,79 @@ def order_corner_points(pts: np.ndarray) -> np.ndarray:
     return rect
 
 
+def _find_best_quad_from_mask(
+    mask_u8: np.ndarray,
+    min_area: float,
+) -> Optional[np.ndarray]:
+    """Extract the largest 4-corner convex polygon from a binary foreground mask."""
+    cnts, _ = cv2.findContours(mask_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    cnts = sorted(cnts, key=cv2.contourArea, reverse=True)
+    for c in cnts[:3]:
+        area = cv2.contourArea(c)
+        if area < min_area:
+            continue
+        hull = cv2.convexHull(c)
+        peri = cv2.arcLength(hull, True)
+        for eps in (0.015, 0.02, 0.03, 0.04, 0.05):
+            approx = cv2.approxPolyDP(hull, eps * peri, True)
+            if len(approx) == 4 and cv2.isContourConvex(approx):
+                return approx.reshape(4, 2).astype(np.float32)
+    return None
+
+
 def detect_document_corners(
     img_bgr: np.ndarray,
     min_area_ratio: float = 0.20,
 ) -> Optional[np.ndarray]:
     """Detect the 4 corners of a rectangular sheet of paper on a background.
 
-    Returns ordered 4 corners as float32 array [[tl_x, tl_y], [tr_x, tr_y], [br_x, br_y], [bl_x, bl_y]]
-    in original image coordinates, or None if no distinct document quad was found.
+    Combines paper-likelihood scoring (bright & low saturation after morphological closing)
+    with structural edge-bridge cutting so patterned/checkered tablecloths are separated cleanly.
+    Returns ordered 4 corners [[tl_x, tl_y], [tr_x, tr_y], [br_x, br_y], [bl_x, bl_y]],
+    or None if no distinct document quad was found.
     """
     h, w = img_bgr.shape[:2]
-    img_area = float(h * w)
-
-    # Downscale for fast edge & contour processing
     scale = 640.0 / max(h, w) if max(h, w) > 640 else 1.0
     sw = max(32, int(round(w * scale)))
     sh = max(32, int(round(h * scale)))
     small = cv2.resize(img_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    min_area_small = float(sw * sh) * min_area_ratio
 
-    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+    # 1. Close internal text & handwriting so the sheet becomes a uniform smooth region
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    closed = cv2.morphologyEx(small, cv2.MORPH_CLOSE, k_close)
 
-    # Strategy 1: Edge detection with dynamic Otsu thresholds
-    high_thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[0]
-    low_thresh = max(10, high_thresh * 0.5)
-    edges = cv2.Canny(blurred, low_thresh, high_thresh)
+    # 2. Paper-likelihood score: bright AND neutral/low saturation
+    hsv = cv2.cvtColor(closed, cv2.COLOR_BGR2HSV).astype(np.float32)
+    paper_score = np.clip(hsv[:, :, 2] - 1.5 * hsv[:, :, 1], 0, 255).astype(np.uint8)
+    _, paper_mask = cv2.threshold(paper_score, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
 
-    # Bridge small gaps in paper borders
-    k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-    dilated_edges = cv2.dilate(edges, k, iterations=1)
+    # 3. Cut thin bridges to adjacent bright background patches using edges on the closed image
+    gray_c = cv2.GaussianBlur(cv2.cvtColor(closed, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    edges = cv2.Canny(gray_c, 25, 80)
+    edges_dil = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    mask_cut = cv2.bitwise_and(paper_mask, cv2.bitwise_not(edges_dil))
+    mask_cut = cv2.morphologyEx(
+        mask_cut, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+    )
 
-    # Strategy 2: Adaptive/Otsu threshold on paper brightness (paper is usually significantly brighter than desk)
-    _, thresh_bright = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    quad_small = _find_best_quad_from_mask(mask_cut, min_area_small)
+    if quad_small is None:
+        # Fallback to uncut paper mask
+        paper_clean = cv2.morphologyEx(
+            paper_mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (9, 9))
+        )
+        quad_small = _find_best_quad_from_mask(paper_clean, min_area_small)
 
-    candidates = []
-
-    for binary_map in (dilated_edges, thresh_bright):
-        contours, _ = cv2.findContours(binary_map, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-        for c in contours:
-            area = cv2.contourArea(c)
-            if area < (img_area * (scale**2) * min_area_ratio):
-                continue
-            peri = cv2.arcLength(c, True)
-            approx = cv2.approxPolyDP(c, 0.02 * peri, True)
-
-            # Check if quad (4 corners) and convex
-            if len(approx) == 4 and cv2.isContourConvex(approx):
-                candidates.append((area, approx.reshape(4, 2)))
-            elif len(approx) > 4:
-                # If slightly curved, use minAreaRect convex hull approx
-                hull = cv2.convexHull(c)
-                hull_peri = cv2.arcLength(hull, True)
-                hull_approx = cv2.approxPolyDP(hull, 0.025 * hull_peri, True)
-                if len(hull_approx) == 4 and cv2.isContourConvex(hull_approx):
-                    candidates.append((area, hull_approx.reshape(4, 2)))
-
-    if not candidates:
+    if quad_small is None:
         return None
 
-    # Pick largest plausible quad candidate
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    best_quad_small = candidates[0][1].astype(np.float32)
-
-    # Map back to full-res original coordinates
-    best_quad_full = best_quad_small / scale
-    # Clamp within image bounds
-    best_quad_full[:, 0] = np.clip(best_quad_full[:, 0], 0, w - 1)
-    best_quad_full[:, 1] = np.clip(best_quad_full[:, 1], 0, h - 1)
-
-    return order_corner_points(best_quad_full)
+    quad_full = quad_small / scale
+    quad_full[:, 0] = np.clip(quad_full[:, 0], 0, w - 1)
+    quad_full[:, 1] = np.clip(quad_full[:, 1], 0, h - 1)
+    return order_corner_points(quad_full)
 
 
 def four_point_transform(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray:
@@ -107,12 +111,10 @@ def four_point_transform(img_bgr: np.ndarray, pts: np.ndarray) -> np.ndarray:
     rect = order_corner_points(pts)
     (tl, tr, br, bl) = rect
 
-    # Width of new image is max of top and bottom edges
     w_a = np.linalg.norm(br - bl)
     w_b = np.linalg.norm(tr - tl)
     max_w = max(int(round(max(w_a, w_b))), 32)
 
-    # Height of new image is max of left and right edges
     h_a = np.linalg.norm(tr - br)
     h_b = np.linalg.norm(tl - bl)
     max_h = max(int(round(max(h_a, h_b))), 32)
@@ -142,11 +144,7 @@ def auto_crop_document(
     img_bgr: np.ndarray,
     min_area_ratio: float = 0.20,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
-    """Detect document on background and perspective-warp it into clean rectangular paper.
-
-    Returns (cropped_bgr, detected_corners). If no distinct document boundary is detected,
-    returns original image untouched with corners=None.
-    """
+    """Detect document on background and perspective-warp it into clean rectangular paper."""
     corners = detect_document_corners(img_bgr, min_area_ratio=min_area_ratio)
     if corners is None:
         return img_bgr.copy(), None

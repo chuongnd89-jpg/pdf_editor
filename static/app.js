@@ -106,6 +106,7 @@ const el = {
   btnConfirmCrop: document.getElementById("btnConfirmCrop"),
   btnAutoDetectCrop: document.getElementById("btnAutoDetectCrop"),
   btnResetCropCorners: document.getElementById("btnResetCropCorners"),
+  btnDrawNewQuad: document.getElementById("btnDrawNewQuad"),
   cropCanvas: document.getElementById("cropCanvas"),
   cropSvg: document.getElementById("cropSvg"),
   cropStage: document.getElementById("cropStage"),
@@ -1014,6 +1015,8 @@ const cropState = {
   rawHeight: 0,
   corners: [], // [[x,y], [x,y], [x,y], [x,y]] in raw coords
   activeCornerIdx: -1,
+  drawMode: false,
+  drawnPoints: [],
   scale: 1,
   offsetX: 0,
   offsetY: 0,
@@ -1081,6 +1084,32 @@ function renderCropStage() {
 function renderCropSvgOverlay() {
   const svg = el.cropSvg;
   svg.innerHTML = "";
+  if (cropState.drawMode) {
+    const pts = cropState.drawnPoints.map((p) => [
+      cropState.offsetX + p[0] * cropState.scale,
+      cropState.offsetY + p[1] * cropState.scale,
+    ]);
+    if (pts.length >= 2) {
+      const line = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+      line.setAttribute("points", pts.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" "));
+      line.setAttribute("fill", "none");
+      line.setAttribute("stroke", "#10b981");
+      line.setAttribute("stroke-width", "2.5");
+      line.setAttribute("stroke-dasharray", "6 4");
+      svg.appendChild(line);
+    }
+    pts.forEach((pt) => {
+      const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      c.setAttribute("cx", pt[0].toFixed(1));
+      c.setAttribute("cy", pt[1].toFixed(1));
+      c.setAttribute("r", "9");
+      c.setAttribute("fill", "#10b981");
+      c.setAttribute("stroke", "#fff");
+      c.setAttribute("stroke-width", "2");
+      svg.appendChild(c);
+    });
+    return;
+  }
   if (!cropState.corners || cropState.corners.length !== 4) return;
 
   const pts = cropState.corners.map((p) => [
@@ -1498,8 +1527,29 @@ function bindEvents() {
   el.btnConfirmCrop.addEventListener("click", confirmManualCrop);
   el.btnAutoDetectCrop.addEventListener("click", autoDetectCropModalCorners);
   el.btnResetCropCorners.addEventListener("click", resetCropModalCorners);
+  el.btnDrawNewQuad.addEventListener("click", () => {
+    cropState.drawMode = true;
+    cropState.drawnPoints = [];
+    renderCropSvgOverlay();
+    showToast("Nhấp chuột lần lượt 4 góc của tờ giấy để tạo khung tứ giác", "info", 3500);
+  });
 
   el.cropSvg.addEventListener("mousedown", (e) => {
+    if (cropState.drawMode) {
+      const rect = el.cropStage.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const rawX = Math.max(0, Math.min(cropState.rawWidth, (sx - cropState.offsetX) / cropState.scale));
+      const rawY = Math.max(0, Math.min(cropState.rawHeight, (sy - cropState.offsetY) / cropState.scale));
+      cropState.drawnPoints.push([rawX, rawY]);
+      if (cropState.drawnPoints.length >= 4) {
+        cropState.corners = cropState.drawnPoints.slice(0, 4);
+        cropState.drawMode = false;
+        cropState.drawnPoints = [];
+      }
+      renderCropSvgOverlay();
+      return;
+    }
     const handle = e.target.closest(".crop-handle");
     if (handle) {
       cropState.activeCornerIdx = Number(handle.dataset.idx);

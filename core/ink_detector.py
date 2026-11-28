@@ -20,6 +20,7 @@ INK_PRESETS: Dict[str, str] = {
     "purple_wide": "Mực tím + Tím xanh",
     "purple_red": "Mực tím + Bút đỏ",
     "all_color": "Mọi mực màu (chỉ giữ mực đen)",
+    "pencil": "Bút chì / Nét viết tay (đề đen trắng)",
     "custom": "Màu tùy chọn (Chấm màu)",
 }
 
@@ -282,6 +283,57 @@ def detect_ink_mask(
             & (darkness > fringe_dark)
             & (~black_protect)
         )
+
+    elif preset == "pencil":
+        # Grayscale / pencil handwriting on B&W printed worksheets:
+        # Protects horizontal ruled lines, solid illustration boxes, and small printed glyphs,
+        # while proposing taller handwritten strokes that cross lines or lighter graphite marks.
+        h, w = img_bgr.shape[:2]
+        gray_img = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        gray_bg = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        rel_gray = np.clip(gray_img / np.maximum(gray_bg, 24.0), 0.0, 1.0)
+
+        ink_thr = 0.74 + 0.10 * sens
+        dark_all = (rel_gray < ink_thr).astype(np.uint8) * 255
+        horiz_k = cv2.getStructuringElement(cv2.MORPH_RECT, (max(25, w // 24), 1))
+        ruled_lines = cv2.morphologyEx(dark_all, cv2.MORPH_OPEN, horiz_k)
+        ruled_lines = cv2.dilate(ruled_lines, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+
+        closed_blocks = cv2.morphologyEx(
+            (rel_gray < 0.72).astype(np.uint8) * 255,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)),
+        )
+        num_l, labels, stats, _ = cv2.connectedComponentsWithStats(closed_blocks, connectivity=8)
+        dense_blocks = np.zeros((h, w), dtype=np.uint8)
+        for cid in range(1, num_l):
+            _, _, bw, bh, area = stats[cid]
+            fill_ratio = area / max(1, bw * bh)
+            if (bw > 40 and bh > 40 and fill_ratio > 0.52) or area > (w * h * 0.015):
+                dense_blocks[labels == cid] = 255
+        dense_blocks = cv2.dilate(
+            dense_blocks, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        )
+
+        cand = ((rel_gray < ink_thr) & (ruled_lines == 0) & (dense_blocks == 0)).astype(np.uint8) * 255
+        bridged = cv2.dilate(cand, np.ones((11, 1), dtype=np.uint8))
+        num_c, c_lbl, c_st, _ = cv2.connectedComponentsWithStats(bridged, connectivity=8)
+
+        min_hand_h = max(22, int(round(h * (0.029 - 0.008 * sens))))
+        keep_ids = c_st[:, cv2.CC_STAT_HEIGHT] >= min_hand_h
+        keep_ids[0] = False
+        tall_mask = np.where(keep_ids[c_lbl], np.uint8(255), np.uint8(0))
+
+        handwriting = cv2.bitwise_and(cand, tall_mask)
+        if halo > 0:
+            k_h = halo * 2 + 1
+            handwriting = cv2.dilate(
+                handwriting, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_h, k_h))
+            )
+            handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(ruled_lines))
+            handwriting = cv2.bitwise_and(handwriting, cv2.bitwise_not(dense_blocks))
+
+        return handwriting, _compute_region_stats(handwriting)
 
     elif preset == "custom" and custom_hue_deg is not None:
         target_cv = (float(custom_hue_deg) % 360.0) / 2.0
