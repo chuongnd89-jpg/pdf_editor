@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Ink Eraser — Xóa chữ viết tay trên phiếu bài tập</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Toolbar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">✦</span>
+          <span class="brand-title">PDF Ink Eraser</span>
+        </div>
+        <button id="btnOpenFile" class="btn btn-secondary" title="Mở file PDF hoặc ảnh chụp bài tập">
+          <span>📂</span> Mở PDF
+        </button>
+        <input id="fileInput" type="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.bmp" hidden />
+        <span id="fileNameBadge" class="file-badge hidden">Chưa mở file</span>
+      </div>
+
+      <!-- Drawing / Editing Tools -->
+      <div class="topbar-tools" id="toolsBar" role="toolbar" aria-label="Công cụ chỉnh sửa">
+        <button class="tool-btn active" data-tool="lasso" title="Khoanh vùng tự do để xóa (Phím L)">
+          <span class="tool-ic">〰</span>
+          <span class="tool-lbl">Khoanh xóa</span>
+        </button>
+        <button class="tool-btn" data-tool="rect" title="Khoanh hình chữ nhật để xóa (Phím R)">
+          <span class="tool-ic">▭</span>
+          <span class="tool-lbl">Khung xóa</span>
+        </button>
+        <button class="tool-btn" data-tool="brush" title="Cọ tẩy thủ công (Phím E)">
+          <span class="tool-ic">✎</span>
+          <span class="tool-lbl">Cọ xóa</span>
+        </button>
+        <div class="tool-sep"></div>
+        <button class="tool-btn" data-tool="restore_brush" title="Cọ khôi phục: tô lên vùng bị xóa nhầm để lấy lại nét gốc (Phím B)">
+          <span class="tool-ic">↺</span>
+          <span class="tool-lbl">Cọ khôi phục</span>
+        </button>
+        <button class="tool-btn" data-tool="restore_lasso" title="Khoanh khôi phục: khoanh vùng bị xóa nhầm để lấy lại nét gốc (Phím U)">
+          <span class="tool-ic">⟲</span>
+          <span class="tool-lbl">Khoanh khôi phục</span>
+        </button>
+        <div class="tool-sep"></div>
+        <button class="tool-btn" data-tool="eyedropper" title="Chấm chọn màu mực viết tay trên phiếu (Phím I)">
+          <span class="tool-ic">💧</span>
+          <span class="tool-lbl">Chấm màu</span>
+        </button>
+        <button class="tool-btn" data-tool="pan" title="Kéo di chuyển trang (Phím H hoặc giữ Space)">
+          <span class="tool-ic">✋</span>
+          <span class="tool-lbl">Kéo trang</span>
+        </button>
+
+        <div id="brushSizeGroup" class="brush-size-group hidden">
+          <label for="brushSizeSlider">Cỡ cọ:</label>
+          <input id="brushSizeSlider" type="range" min="4" max="80" value="18" />
+          <span id="brushSizeVal">18px</span>
+        </div>
+      </div>
+
+      <!-- History, View & Export -->
+      <div class="topbar-right">
+        <div class="history-group">
+          <button id="btnUndo" class="btn btn-icon" disabled title="Hoàn tác bước vừa làm (Ctrl+Z)">
+            ↩ Hoàn tác <span id="undoCount" class="count-pill hidden">0</span>
+          </button>
+          <button id="btnRedo" class="btn btn-icon" disabled title="Làm lại (Ctrl+Y)">
+            ↪
+          </button>
+        </div>
+
+        <button id="btnCompare" class="btn btn-secondary" disabled title="Nhấn giữ (hoặc giữ phím V) để xem bản gốc">
+          👁 Bản gốc
+        </button>
+
+        <div class="zoom-group">
+          <button id="btnZoomOut" class="btn btn-icon" disabled title="Thu nhỏ (-)">−</button>
+          <button id="btnZoomFit" class="btn btn-icon zoom-label" disabled title="Vừa khung nhìn">100%</button>
+          <button id="btnZoomIn" class="btn btn-icon" disabled title="Phóng to (+)">+</button>
+        </div>
+
+        <button id="btnExport" class="btn btn-primary" disabled title="Xuất và tải về file PDF đã làm sạch">
+          💾 Lưu PDF
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Workspace -->
+    <main class="workspace">
+      <!-- Left Sidebar: Thumbnails -->
+      <aside class="sidebar-left">
+        <div class="panel-header">
+          <span>Danh sách trang</span>
+          <span id="pageCountLabel" class="muted">0 trang</span>
+        </div>
+        <div id="thumbnailsList" class="thumbnails-list">
+          <div class="empty-hint">Chưa có trang nào</div>
+        </div>
+      </aside>
+
+      <!-- Center Canvas Stage -->
+      <section id="viewport" class="viewport">
+        <!-- Empty Welcome Dropzone -->
+        <div id="dropzone" class="dropzone">
+          <div class="dropzone-card">
+            <div class="dropzone-icon">📄</div>
+            <h1>Xóa chữ viết tay trên phiếu bài tập PDF</h1>
+            <p class="dropzone-sub">
+              Tải ảnh chụp hoặc file PDF phiếu bài tập đã làm (mực tím viết tay).<br />
+              Ứng dụng tự động nhận diện và xóa sạch chữ viết tay, giữ nguyên đề chữ đen &amp; xanh đánh máy.
+            </p>
+            <button id="btnDropzoneOpen" class="btn btn-primary btn-lg">
+              📂 Chọn file PDF hoặc Ảnh chụp
+            </button>
+            <p class="dropzone-hint">Hoặc kéo thả file PDF vào đây</p>
+            <div class="feature-pills">
+              <span>✨ Tự động xóa mực tím</span>
+              <span>〰 Khoanh vùng bằng chuột</span>
+              <span>↩ Hoàn tác &amp; Khôi phục vùng</span>
+              <span>💾 Xuất lại file PDF</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Page Canvas Stack -->
+        <div id="canvasStage" class="canvas-stage hidden">
+          <canvas id="workCanvas"></canvas>
+          <canvas id="maskCanvas"></canvas>
+          <svg id="uiSvg" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+
+        <!-- Floating Compare Banner -->
+        <div id="compareBanner" class="floating-banner hidden">
+          Đang xem ảnh GỐC (chưa chỉnh sửa)
+        </div>
+
+        <!-- Floating Page Navigator -->
+        <div id="pageNavBar" class="page-nav hidden">
+          <button id="btnPrevPage" class="btn btn-icon" title="Trang trước">◀</button>
+          <span id="pageIndicator">Trang 1 / 1</span>
+          <button id="btnNextPage" class="btn btn-icon" title="Trang sau">▶</button>
+        </div>
+      </section>
+
+      <!-- Right Sidebar: Auto-Detection Controls -->
+      <aside class="sidebar-right">
+        <div class="panel-header">
+          <span>Tự động xóa chữ viết tay</span>
+        </div>
+
+        <div class="panel-body">
+          <div class="control-block">
+            <label class="field-label" for="presetSelect">Loại mực cần tự động xóa</label>
+            <select id="presetSelect" class="select-input">
+              <option value="purple">Mực tím (bảo vệ mực đen &amp; xanh)</option>
+              <option value="purple_wide">Mực tím + Tím xanh</option>
+              <option value="purple_red">Mực tím + Bút đỏ chấm bài</option>
+              <option value="all_color">Mọi mực màu (đề chỉ in đen trắng)</option>
+              <option value="custom">Màu tùy chọn (dùng Chấm màu)</option>
+            </select>
+          </div>
+
+          <div id="customHueBlock" class="control-block hidden">
+            <div class="custom-hue-row">
+              <span class="field-label" style="margin:0">Màu đang chọn:</span>
+              <div class="swatch-pill">
+                <span id="customColorSwatch" class="color-swatch"></span>
+                <span id="customHueLabel">290°</span>
+              </div>
+              <button id="btnPickInkQuick" class="btn btn-xs btn-secondary" title="Bấm vào nét chữ trên trang để lấy màu">
+                💧 Chấm lại
+              </button>
+            </div>
+            <label class="field-label" for="hueTolSlider">
+              Biên độ màu (± <span id="hueTolVal">24°</span>)
+            </label>
+            <input id="hueTolSlider" type="range" min="8" max="55" value="24" />
+          </div>
+
+          <div class="control-block">
+            <div class="slider-header">
+              <label class="field-label" for="sensitivitySlider">Độ nhạy nhận diện</label>
+              <span id="sensitivityVal" class="val-badge">55%</span>
+            </div>
+            <input id="sensitivitySlider" type="range" min="10" max="95" value="55" />
+            <div class="slider-hints">
+              <span>Chặt (ít nhầm)</span>
+              <span>Nhạy (bắt nét mờ)</span>
+            </div>
+          </div>
+
+          <div class="control-block">
+            <div class="slider-header">
+              <label class="field-label" for="haloSlider">Mở rộng viền xóa</label>
+              <span id="haloVal" class="val-badge">2 px</span>
+            </div>
+            <input id="haloSlider" type="range" min="0" max="5" value="2" />
+          </div>
+
+          <div class="control-block">
+            <label class="field-label">Kiểu lấp nền khi xóa</label>
+            <div class="radio-group">
+              <label class="radio-opt">
+                <input type="radio" name="fillMode" value="paper" checked />
+                <span>Khớp màu giấy tự nhiên (khuyên dùng)</span>
+              </label>
+              <label class="radio-opt">
+                <input type="radio" name="fillMode" value="white" />
+                <span>Nền trắng tinh (#FFFFFF)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="control-block">
+            <label class="toggle-row">
+              <input id="togglePreviewMask" type="checkbox" checked />
+              <span>Hiện vùng mực tím phát hiện (màu hồng)</span>
+            </label>
+            <div id="detectStatusBox" class="status-box">
+              Mở file PDF để bắt đầu quét mực viết tay.
+            </div>
+            <button id="btnDetectNow" class="btn btn-secondary btn-full" disabled>
+              🔍 Quét lại trang này
+            </button>
+          </div>
+
+          <div class="action-stack">
+            <button id="btnAutoCleanPage" class="btn btn-accent btn-full" disabled>
+              ✨ Tự động xóa mực ở trang này
+            </button>
+            <button id="btnAutoCleanAll" class="btn btn-secondary btn-full" disabled>
+              📚 Tự động xóa tất cả các trang
+            </button>
+            <button id="btnUndoBatch" class="btn btn-warning btn-full hidden">
+              ↩ Hoàn tác xóa tất cả trang
+            </button>
+            <button id="btnResetPage" class="btn btn-ghost btn-full" disabled>
+              ↺ Khôi phục trang này về bản gốc
+            </button>
+          </div>
+
+          <div class="help-box">
+            <div class="help-title">Mẹo sử dụng nhanh</div>
+            <ul>
+              <li><strong>Khoanh xóa (L) / Khung (R):</strong> Khoanh chuột quanh phần bài làm còn sót để xóa.</li>
+              <li><strong>Cọ khôi phục (B) / Khoanh khôi phục (U):</strong> Nếu tự động xóa lấy nhầm chi tiết đề bài, tô hoặc khoanh lên chỗ đó để lấy lại ảnh gốc.</li>
+              <li><strong>Ctrl + Z:</strong> Hoàn tác từng bước xóa nhầm.</li>
+              <li><strong>Cuộn chuột:</strong> Phóng to / thu nhỏ tại vị trí trỏ chuột.</li>
+            </ul>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Loading Overlay -->
+    <div id="loadingOverlay" class="loading-overlay hidden">
+      <div class="loading-card">
+        <div class="spinner"></div>
+        <div id="loadingText">Đang xử lý...</div>
+      </div>
+    </div>
+
+    <!-- Export PDF Modal -->
+    <div id="exportModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>Lưu lại thành file PDF</h2>
+          <button id="btnCloseExport" class="btn btn-icon">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="control-block">
+            <label class="field-label" for="exportFilename">Tên file PDF xuất ra</label>
+            <input id="exportFilename" type="text" class="text-input" placeholder="bai_tap_sach.pdf" />
+          </div>
+          <div class="control-block">
+            <label class="field-label" for="exportQuality">Chất lượng ảnh trang trong PDF</label>
+            <select id="exportQuality" class="select-input">
+              <option value="high">Cao — Rõ nét &amp; nhẹ (JPEG 92% — khuyên dùng)</option>
+              <option value="lossless">Tối đa — Không nén (PNG, dung lượng lớn)</option>
+              <option value="compact">Gọn nhẹ — Dễ gửi Zalo/Email (JPEG 78%)</option>
+            </select>
+          </div>
+          <div id="exportSummary" class="status-box"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btnCancelExport" class="btn btn-secondary">Hủy</button>
+          <button id="btnConfirmExport" class="btn btn-primary">💾 Tải xuống PDF</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toastContainer" class="toast-container"></div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
